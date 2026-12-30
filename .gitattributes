@@ -1,0 +1,12 @@
+# Keep CRLF out of the repository
+* text=auto eol=lf
+
+# Recognize package templates as Bash scripts in GitHub Linguist
+template linguist-language=bash
+
+# Merge shared library entries from both branches without conflict markers
+common/shlibs merge=union
+
+# Disable space-before-tab and trailing whitespace checks for patch files
+*.patch whitespace=-space-before-tab,-trailing-space
+*.diff whitespace=-space-before-tab,-trailing-space
