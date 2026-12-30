@@ -1,0 +1,106 @@
+name: Build overlay
+
+on:
+  push:
+    paths:
+      - 'srcpkgs/**'
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: Space-separated source packages (empty for all)
+        type: string
+      architecture:
+        type: choice
+        description: Void architecture
+        options: [x86_64, x86_64-musl, all]
+      publish:
+        description: Publish to rolling from the default branch
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.plan.outputs.packages }}
+      arches: ${{ steps.plan.outputs.arches }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          BASE_SHA: ${{ github.event.before }}
+          PACKAGES: ${{ inputs.packages }}
+          ARCH: ${{ inputs.architecture || 'all' }}
+        run: |
+          set -o pipefail
+          read -ra names <<< "$PACKAGES"
+          packages=$(scripts/select "${names[@]}" | paste -sd ' ')
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          if [[ $ARCH == all ]]; then
+            echo 'arches=["x86_64","x86_64-musl"]' >> "$GITHUB_OUTPUT"
+          else
+            echo "arches=$(jq -cn --arg arch "$ARCH" '[$arch]')" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: select
+    if: needs.select.outputs.packages != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.select.outputs.arches) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: void-linux/void-packages
+          ref: e2a448f1204c3f401fc8b4c0b0037a195b1e123b
+          path: .void-packages
+          persist-credentials: false
+      - uses: actions/cache@v6
+        with:
+          path: .void-packages/hostdir/ccache
+          key: ccache-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-${{ matrix.arch }}-
+      - name: Build in disposable Void container
+        env:
+          PACKAGES: ${{ needs.select.outputs.packages }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          docker run --rm --privileged -v "$PWD:/work" -w /work \
+            -e BUILDER_UID="$(id -u)" -e ARCH -e PACKAGES -e OVERLAY_OUTPUT=/work/out \
+            ghcr.io/void-linux/void-glibc-full /bin/sh -ec '
+              xbps-install -Syu xbps
+              xbps-install -y bash git curl util-linux
+              useradd -m -G xbuilder -u "$BUILDER_UID" builder
+              printf "%s\n" XBPS_CHROOT_CMD=uchroot XBPS_CCACHE=yes > .void-packages/etc/conf
+              set -f
+              runuser -u builder -- scripts/build "$ARCH" $PACKAGES
+            '
+      - uses: actions/upload-artifact@v7
+        if: hashFiles('out/*.xbps') != ''
+        with:
+          name: packages-${{ matrix.arch }}
+          path: out/*.xbps
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || inputs.publish)
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish.yml
+    secrets:
+      XBPS_PRIVATE_KEY: ${{ secrets.XBPS_PRIVATE_KEY }}
+      XBPS_PASSPHRASE: ${{ secrets.XBPS_PASSPHRASE }}

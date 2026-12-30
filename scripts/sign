@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+
+# Run in the isolated Void signing container, with the staging directory as cwd.
+set -eu
+umask 077
+key=$(mktemp)
+trap 'rm -f "$key"' EXIT
+printf '%s\n' "${XBPS_PRIVATE_KEY:?}" > "$key"
+unset XBPS_PRIVATE_KEY
+export XBPS_ARCH
+for XBPS_ARCH do
+	xbps-rindex -a ./*."$XBPS_ARCH".xbps
+	xbps-rindex --sign --privkey "$key" --signedby "${GITHUB_REPOSITORY:?}" "$PWD"
+	xbps-rindex --sign-pkg --privkey "$key" ./*."$XBPS_ARCH".xbps
+	test -s "$XBPS_ARCH-repodata"
+done

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+shopt -s nullglob
+
+# Publish one CI artifact set. The caller must hold the rolling release lock.
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "${1:?Expected a directory of built packages}"
+packages=(*.xbps)
+((${#packages[@]})) || { echo "No packages to publish" >&2; exit 1; }
+
+# Distinguish an empty release from an API failure. Fetch the complete inventory.
+api="repos/${GITHUB_REPOSITORY:?}/releases"
+id=$(gh api "$api/tags/rolling" --jq .id)
+assets=$(gh api --paginate "$api/$id/assets?per_page=100" --jq '.[].name')
+has_asset() { grep -Fxq -- "$1" <<< "$assets"; }
+
+declare -A targets=()
+binaries=()
+signatures=()
+for file in "${packages[@]}"; do
+	[[ $file =~ ^[[:alnum:]_+][[:alnum:].+_~-]*\.([a-z0-9_]+(-musl)?)\.xbps$ ]] || exit 1
+	arch=${BASH_REMATCH[1]}
+	targets[$arch]=1
+	# A versioned filename is immutable. On retry sign the exact bytes
+	# already served, even if a repeated build was not reproducible.
+	if has_asset "$file"; then
+		echo "Reusing $file (bump revision to replace it)"
+		gh release download rolling --pattern "$file" --clobber
+	else
+		if has_asset "$file.sig2"; then
+			echo "Orphan signature for $file. Restore the original binary first." >&2
+			exit 1
+		fi
+		binaries+=("$file")
+	fi
+	if ! has_asset "$file.sig2"; then signatures+=("$file.sig2"); fi
+done
+
+indexes=()
+for arch in "${!targets[@]}"; do
+	index=$arch-repodata
+	if has_asset "$index"; then
+		gh release download rolling --pattern "$index"
+		test -s "$index"
+	else
+		while IFS= read -r asset; do
+			if [[ $asset == *."$arch".xbps && ! -f $asset ]]; then
+				echo "Missing $index for $asset. Restore the index first." >&2
+				exit 1
+			fi
+		done <<< "$assets"
+	fi
+	indexes+=("$index")
+done
+
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+	-v "$PWD:/repo" -w /repo -v "$root/scripts/sign:/sign:ro" \
+	-e XBPS_PRIVATE_KEY -e XBPS_PASSPHRASE -e GITHUB_REPOSITORY \
+	ghcr.io/void-linux/void-glibc-full /bin/sh /sign "${!targets[@]}"
+
+if ((${#binaries[@]})); then gh release upload rolling "${binaries[@]}"; fi
+if ((${#signatures[@]})); then gh release upload rolling "${signatures[@]}"; fi
+gh release upload rolling --clobber "${indexes[@]}"

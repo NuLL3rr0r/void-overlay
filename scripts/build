@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# Usage: scripts/build ARCH PACKAGE...
+cd "$(dirname "$0")/.."
+arch=${1:?Usage: scripts/build ARCH PACKAGE...}
+shift
+: "${1:?Specify at least one source package}"
+[[ $arch =~ ^[a-z0-9_]+(-musl)?$ ]]
+BASE_SHA= scripts/select "$@" >/dev/null
+
+# Use a dedicated checkout. Copy the full overlay so dependencies and
+# relative subpackage links resolve inside the xbps-src chroot.
+tree=.void-packages
+[[ -x $tree/xbps-src && ! -L $tree ]] || {
+	echo "Clone void-linux/void-packages into $tree first" >&2
+	exit 1
+}
+for path in srcpkgs/*; do
+	dest=$tree/$path
+	if [[ -L $dest ]]; then
+		[[ -L $path && $(readlink "$path") == "$(readlink "$dest")" ]] || exit 1
+		continue
+	elif [[ -e $dest ]]; then
+		[[ -f $dest/.overlay-copy ]] || {
+			echo "Refusing to overwrite $dest" >&2
+			exit 1
+		}
+		rm -rf -- "$dest"
+	fi
+	cp -a "$path" "$dest"
+	if [[ ! -L $path ]]; then touch "$dest/.overlay-copy"; fi
+done
+
+cd "$tree"
+src=(./xbps-src -A "$arch")
+if [[ ! -s masterdir-$arch/.xbps_chroot_init ]]; then
+	"${src[@]}" binary-bootstrap
+fi
+# Match Void's archs globs (including exclusions) before a CI matrix build.
+supports_arch() {
+	local pattern
+	for pattern do
+		if [[ $arch == ${pattern#\~} ]]; then
+			[[ $pattern != '~'* ]]
+			return
+		fi
+	done
+	[[ $# == 0 || $pattern == '~'* ]]
+}
+
+built=0
+for name do
+	if [[ -n ${OVERLAY_OUTPUT:-} ]]; then
+		archs=$("${src[@]}" -q show-pkg-var "$name" <<< archs)
+		read -ra patterns <<< "$archs"
+		if ! supports_arch "${patterns[@]}"; then
+			echo "Skipping $name on $arch (archs=$archs)"
+			continue
+		fi
+	fi
+	"${src[@]}" pkg "$name"
+	built=1
+done
+
+# CI starts with an empty binpkgs. Exclude official packages built as
+# dependencies while keeping overlay subpackages with srcpkgs links.
+if [[ -n ${OVERLAY_OUTPUT:-} ]]; then
+	((built)) || exit 0
+	mkdir -p "$OVERLAY_OUTPUT"
+	for file in hostdir/binpkgs/*."$arch".xbps; do
+		[[ -f $file ]] || continue
+		pkgver=${file##*/}
+		name=$(xbps-uhelper getpkgname "${pkgver%.$arch.xbps}")
+		[[ -f ../srcpkgs/$name/template ]] || continue
+		cp "$file" "$OVERLAY_OUTPUT/"
+	done
+	compgen -G "$OVERLAY_OUTPUT/*.xbps" >/dev/null || {
+		echo "No overlay binaries found in hostdir/binpkgs" >&2
+		exit 1
+	}
+fi

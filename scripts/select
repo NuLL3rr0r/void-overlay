@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# List source packages, optionally limited to a push or a manual selection.
+cd "$(dirname "$0")/.."
+
+if [[ -n ${BASE_SHA:-} && ! $BASE_SHA =~ ^0+$ ]]; then
+	changes=$(git diff --no-renames --name-only "$BASE_SHA" HEAD -- srcpkgs/)
+	while IFS=/ read -r _ name _; do
+		[[ -n $name && -f srcpkgs/$name/template ]] || continue
+		basename "$(readlink -f "srcpkgs/$name")"
+	done <<< "$changes" | sort -u
+elif (($#)); then
+	for name do
+		if [[ ! $name =~ ^[[:alnum:]_+][[:alnum:].+_-]*$ || ! -f srcpkgs/$name/template || -L srcpkgs/$name ]]; then
+			echo "Unknown source package: $name" >&2
+			exit 1
+		fi
+		echo "$name"
+	done
+else
+	for path in srcpkgs/*; do
+		[[ -f $path/template && ! -L $path ]] || continue
+		basename "$path"
+	done
+fi

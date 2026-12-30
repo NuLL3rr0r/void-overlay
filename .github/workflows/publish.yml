@@ -1,0 +1,37 @@
+name: Publish signed XBPS repository
+
+on:
+  workflow_call:
+    secrets:
+      XBPS_PRIVATE_KEY:
+        required: true
+      XBPS_PASSPHRASE:
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rolling-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: incoming
+      - name: Merge, sign and upload packages before indexes
+        if: hashFiles('incoming/*.xbps') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          XBPS_PRIVATE_KEY: ${{ secrets.XBPS_PRIVATE_KEY }}
+          XBPS_PASSPHRASE: ${{ secrets.XBPS_PASSPHRASE }}
+        run: scripts/publish incoming
