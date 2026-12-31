@@ -4,6 +4,13 @@ on:
   push:
     paths:
       - 'srcpkgs/**'
+      - 'conf/**'
+      - '.github/workflows/**'
+      - 'scripts/**'
+      # Dispatch, publication and recovery changes alone need no recompilation.
+      - '!.github/workflows/build.yml'
+      - '!.github/workflows/publish.yml'
+      - '!scripts/ci/recover'
   workflow_dispatch:
     inputs:
       packages:
@@ -13,20 +20,45 @@ on:
         type: choice
         description: Void architecture
         options: [x86_64, x86_64-musl, all]
+      cache_gib:
+        description: ccache GiB per architecture (5–8 may replace before upload)
+        type: choice
+        default: '8'
+        options: ['1', '2', '3', '4', '5', '6', '7', '8']
+      dependency_mode:
+        description: Dependency builds (auto uses conf/binary-only.conf per package)
+        type: choice
+        default: auto
+        options: [auto, binary-only, allow-source]
+      void_revision:
+        description: Optional full void-packages commit SHA (checked instead of automatic search)
+        type: string
       publish:
         description: Publish to rolling from the default branch
         type: boolean
         default: false
 
+# Serialize builds and checkpoint rotation across workflow runs.
+concurrency:
+  group: overlay-build
+  queue: max
+
 permissions:
   contents: read
+  actions: write
 
 jobs:
   select:
+    if: github.event.repository.private == false
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     outputs:
       packages: ${{ steps.plan.outputs.packages }}
-      arches: ${{ steps.plan.outputs.arches }}
+      architecture: ${{ inputs.architecture || 'all' }}
+      cache_mib: ${{ steps.plan.outputs.cache_mib }}
+      image: ${{ steps.plan.outputs.image }}
+      epoch: ${{ steps.plan.outputs.epoch }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -36,71 +68,96 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.before }}
           PACKAGES: ${{ inputs.packages }}
-          ARCH: ${{ inputs.architecture || 'all' }}
+          CACHE_GIB: ${{ inputs.cache_gib || '8' }}
         run: |
           set -o pipefail
+          if [[ ! $CACHE_GIB =~ ^[1-8]$ ]]; then
+            echo "::error::Choose 1–8 GiB per architecture."
+            exit 1
+          fi
+          echo "cache_mib=$((CACHE_GIB * 1024))" >> "$GITHUB_OUTPUT"
           read -ra names <<< "$PACKAGES"
+          # Shared build changes affect every source package.
+          if [[ -n $BASE_SHA && ! $BASE_SHA =~ ^0+$ ]] &&
+             ! git diff --quiet "$BASE_SHA" HEAD -- .github/workflows/ scripts/ conf/ \
+               ':(exclude).github/workflows/build.yml' ':(exclude).github/workflows/publish.yml' \
+               ':(exclude)scripts/ci/recover'; then
+            export BASE_SHA=
+          fi
           packages=$(scripts/select "${names[@]}" | paste -sd ' ')
           echo "packages=$packages" >> "$GITHUB_OUTPUT"
-          if [[ $ARCH == all ]]; then
-            echo 'arches=["x86_64","x86_64-musl"]' >> "$GITHUB_OUTPUT"
-          else
-            echo "arches=$(jq -cn --arg arch "$ARCH" '[$arch]')" >> "$GITHUB_OUTPUT"
-          fi
-
-  build:
-    needs: select
-    if: needs.select.outputs.packages != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: ${{ fromJSON(needs.select.outputs.arches) }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          repository: void-linux/void-packages
-          ref: e2a448f1204c3f401fc8b4c0b0037a195b1e123b
-          path: .void-packages
-          persist-credentials: false
-      - uses: actions/cache@v6
-        with:
-          path: .void-packages/hostdir/ccache
-          key: ccache-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ccache-${{ matrix.arch }}-
-      - name: Build in disposable Void container
+          [[ -n $packages ]] || exit 0
+          # Resolve the mutable image tag once for the entire chain.
+          image=ghcr.io/void-linux/void-glibc-full
+          docker pull "$image"
+          echo "image=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(git show -s --format=%ct HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Validate manual revision
+        if: inputs.void_revision != '' && steps.plan.outputs.packages != ''
         env:
-          PACKAGES: ${{ needs.select.outputs.packages }}
-          ARCH: ${{ matrix.arch }}
+          REV: ${{ inputs.void_revision }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          docker run --rm --privileged -v "$PWD:/work" -w /work \
-            -e BUILDER_UID="$(id -u)" -e ARCH -e PACKAGES -e OVERLAY_OUTPUT=/work/out \
-            ghcr.io/void-linux/void-glibc-full /bin/sh -ec '
-              xbps-install -Syu xbps
-              xbps-install -y bash git curl util-linux
-              useradd -m -G xbuilder -u "$BUILDER_UID" builder
-              printf "%s\n" XBPS_CHROOT_CMD=uchroot XBPS_CCACHE=yes > .void-packages/etc/conf
-              set -f
-              runuser -u builder -- scripts/build "$ARCH" $PACKAGES
-            '
-      - uses: actions/upload-artifact@v7
-        if: hashFiles('out/*.xbps') != ''
-        with:
-          name: packages-${{ matrix.arch }}
-          path: out/*.xbps
-          if-no-files-found: error
-          compression-level: 0
+          [[ $REV =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Expected a full void-packages commit SHA"; exit 1; }
+          status=$(gh api "repos/void-linux/void-packages/compare/$REV...master?per_page=1" --jq .status)
+          [[ $status == ahead || $status == identical ]] || { echo "::error::Revision is outside upstream master history"; exit 1; }
 
-  publish:
-    needs: build
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || inputs.publish)
+  glibc:
+    needs: select
+    if: needs.select.outputs.packages != '' && needs.select.outputs.architecture != 'x86_64-musl'
+    uses: ./.github/workflows/architecture.yml
+    with:
+      arch: x86_64
+      void_override: ${{ inputs.void_revision || '' }}
+      dependency_mode: ${{ inputs.dependency_mode || 'auto' }}
+      cache_mib: ${{ needs.select.outputs.cache_mib }}
+      packages: ${{ needs.select.outputs.packages }}
+      image: ${{ needs.select.outputs.image }}
+      epoch: ${{ needs.select.outputs.epoch }}
+
+  publish_glibc:
+    needs: glibc
+    if: >-
+      !cancelled() && needs.glibc.result == 'success' && needs.glibc.outputs.status == 'complete' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'push' || inputs.publish)
     permissions:
+      actions: read
       contents: write
     uses: ./.github/workflows/publish.yml
+    with:
+      architecture: x86_64
+    secrets:
+      XBPS_PRIVATE_KEY: ${{ secrets.XBPS_PRIVATE_KEY }}
+      XBPS_PASSPHRASE: ${{ secrets.XBPS_PASSPHRASE }}
+
+  musl:
+    needs: [select, glibc, publish_glibc]
+    if: >-
+      !cancelled() && needs.select.result == 'success' && needs.select.outputs.packages != '' &&
+      needs.select.outputs.architecture != 'x86_64'
+    uses: ./.github/workflows/architecture.yml
+    with:
+      arch: x86_64-musl
+      void_override: ${{ inputs.void_revision || '' }}
+      dependency_mode: ${{ inputs.dependency_mode || 'auto' }}
+      cache_mib: ${{ needs.select.outputs.cache_mib }}
+      packages: ${{ needs.select.outputs.packages }}
+      image: ${{ needs.select.outputs.image }}
+      epoch: ${{ needs.select.outputs.epoch }}
+
+  publish_musl:
+    needs: musl
+    if: >-
+      !cancelled() && needs.musl.result == 'success' && needs.musl.outputs.status == 'complete' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'push' || inputs.publish)
+    permissions:
+      actions: read
+      contents: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      architecture: x86_64-musl
     secrets:
       XBPS_PRIVATE_KEY: ${{ secrets.XBPS_PRIVATE_KEY }}
       XBPS_PASSPHRASE: ${{ secrets.XBPS_PASSPHRASE }}

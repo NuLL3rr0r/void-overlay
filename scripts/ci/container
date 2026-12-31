@@ -1,0 +1,45 @@
+#!/usr/bin/env sh
+
+set -eu
+
+# Runs only in the ephemeral Void container. No host package changes.
+setup_packages() {
+	xbps-install -Syu xbps && xbps-install -y bash git curl util-linux ccache
+}
+if [ "${1:-}" = resolve ]; then
+	log=$(mktemp)
+	trap 'rm -f "$log"' EXIT
+	setup_packages > "$log" 2>&1 || { cat "$log" >&2; exit 1; }
+	rm -f "$log"
+	trap - EXIT
+else
+	setup_packages
+fi
+useradd -m -G xbuilder -u "$BUILDER_UID" builder
+if [ "${1:-}" = resolve ]; then
+	exec runuser -u builder -- bash scripts/ci/resolve
+fi
+# Leave XBPS_MAKEJOBS unset so xbps-src uses nproc inside the runner.
+printf '%s\n' XBPS_CHROOT_CMD=uchroot XBPS_CCACHE=yes > .void-packages/etc/conf
+cp scripts/ci/dependencies.sh .void-packages/common/hooks/pre-fetch/00-overlay-dependencies.sh
+cp scripts/ci/pre-build.sh .void-packages/common/hooks/pre-build/99-checkpoint.sh
+cp scripts/ci/driver .void-packages/ci-driver
+
+# Use the same on-disk configuration for the outer diagnostics and the
+# chroot. xbps-src clears arbitrary CCACHE_* variables at the boundary.
+export CCACHE_DIR="/work/$CACHE_DIR"
+runuser -u builder -- ccache --version
+runuser -u builder -- ccache --show-stats -v
+set -f
+rc=0
+runuser -u builder -- bash scripts/ci/driver "$ARCH" $PACKAGES || rc=$?
+echo "xbps-src status=$rc"
+ccache --show-stats -vv
+ccache --print-stats > .void-packages/hostdir/session.stats
+if { [ "$rc" = 1 ] || [ "$rc" = 124 ]; } && [ -s .void-packages/hostdir/interrupted ]; then
+	echo "Controlled interruption of $(cat .void-packages/hostdir/interrupted)"
+	# Release the disposable build tree before actions/cache stages its archive.
+	runuser -u builder -- .void-packages/xbps-src -A "$ARCH" zap
+	exit 75
+fi
+exit "$rc"

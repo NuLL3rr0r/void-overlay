@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# GNU timeout signals the whole driver process group. Ninja also forwards
+# TERM to its own subprocess groups. Never checkpoint on exit code alone.
+host=/host
+tool=/usr/bin/${0##*/}
+grace=0
+if [[ ${0##*/} == driver ]]; then
+	# Outer watchdog for bootstrap, configure, packaging and builds that
+	# bypass PATH. Let an interrupted inner driver finish shutting down.
+	host=/work/.void-packages/hostdir
+	tool=/work/scripts/build
+	grace=180
+fi
+# Void wraps date(1) to return SOURCE_DATE_EPOCH. Use Bash's wall clock.
+remaining=$(( $(<"$host/deadline") + grace - EPOCHSECONDS ))
+if ((remaining <= 0)); then
+	echo "Deadline reached before starting $tool"
+	echo "$tool" > "$host/interrupted"
+	exit 124
+fi
+
+# Keep timeout's own diagnostics separate from the streamed build output.
+exec {output}>&1
+rc=0
+notice=$(LC_MESSAGES=C timeout --verbose --kill-after=120s "${remaining}s" \
+	bash -c 'exec "$@" 2>&1' _ "$tool" "$@" 2>&1 >&"$output") || rc=$?
+if [[ -n $notice ]]; then echo "$notice" >&2; fi
+if [[ $rc == 124 && $notice == *"sending signal TERM"* && $notice != *"sending signal KILL"* ]]; then
+	echo "$tool" > "$host/interrupted"
+fi
+exit "$rc"

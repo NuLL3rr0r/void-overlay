@@ -1,7 +1,22 @@
 name: Publish signed XBPS repository
 
 on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Source Build overlay run ID (not the run number)
+        required: true
+        type: string
+      architecture:
+        description: Artifact to sign and publish to rolling
+        required: true
+        type: choice
+        options: [x86_64, x86_64-musl]
   workflow_call:
+    inputs:
+      architecture:
+        type: string
+        required: true
     secrets:
       XBPS_PRIVATE_KEY:
         required: true
@@ -9,26 +24,36 @@ on:
         required: false
 
 permissions:
+  actions: read
   contents: write
 
 concurrency:
   group: rolling-publication
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   publish:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@v8
+        if: inputs.run_id == ''
         with:
-          pattern: packages-*
-          merge-multiple: true
+          name: packages-${{ inputs.architecture }}
           path: incoming
+      - name: Recover and verify a previous build
+        if: inputs.run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RUN_ID: ${{ inputs.run_id }}
+          ARCH: ${{ inputs.architecture }}
+        run: python3 scripts/ci/recover
       - name: Merge, sign and upload packages before indexes
-        if: hashFiles('incoming/*.xbps') != ''
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

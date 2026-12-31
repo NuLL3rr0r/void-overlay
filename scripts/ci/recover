@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+
+"""Recover one trusted Build overlay artifact without executing its source tree."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import zipfile
+
+
+def require(condition, message):
+	if not condition:
+		raise SystemExit(message)
+
+
+def api(endpoint):
+	return json.loads(subprocess.check_output(['gh', 'api', endpoint]))
+
+
+def verify_package(path, arch):
+	# Read the XBPS metadata and hash the payload without unpacking or running it.
+	metadata = {}
+	payload = {}
+	with subprocess.Popen(['zstd', '-dc', path], stdout=subprocess.PIPE) as stream:
+		with tarfile.open(fileobj=stream.stdout, mode='r|') as package:
+			for entry in package:
+				name = entry.name.removeprefix('./')
+				if name in ('props.plist', 'files.plist'):
+					metadata[name] = plistlib.loads(package.extractfile(entry).read())
+				elif entry.isfile() and name not in ('INSTALL', 'REMOVE'):
+					payload['/' + name] = hashlib.file_digest(package.extractfile(entry), 'sha256').hexdigest()
+		stream.stdout.read()
+		require(stream.wait() == 0, f'Invalid XBPS compression for {path}')
+
+	props = metadata['props.plist']
+	expected = {f['file']: f['sha256'] for key in ('files', 'conf_files')
+	            for f in metadata['files.plist'].get(key, [])}
+	require(payload == expected, f'Invalid payload for {path}')
+	name, source, version = props['pkgname'], props['sourcepkg'], props['version']
+	require(props['architecture'] == arch and props['pkgver'] == f'{name}-{version}'
+	        and path.name == f'{name}-{version}.{arch}.xbps', f'Invalid package identity for {path}')
+	require(re.fullmatch(r'[A-Za-z0-9_+][A-Za-z0-9_+.-]*', source), 'Invalid source package')
+	# Check the package mapping against the trusted publishing checkout.
+	# The original build commit may have disappeared after a force-push.
+	packages = Path('srcpkgs')
+	require(not (packages / source).is_symlink() and (packages / source / 'template').is_file(),
+	        f'Unknown source package {source}')
+	if name != source:
+		link = packages / name
+		require(link.is_symlink() and os.readlink(link) == source, f'Unexpected subpackage {name}')
+	print(f'Verified {path.name} ({len(payload)} payload files)')
+	return f'{source}-{version}.{arch}.xbps'
+
+
+def recover():
+	require(os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch', 'Recovery requires manual dispatch')
+	run_id, arch = os.environ['RUN_ID'], os.environ['ARCH']
+	require(re.fullmatch('[1-9][0-9]*', run_id), 'Invalid source run ID')
+	job = {'x86_64': 'glibc', 'x86_64-musl': 'musl'}[arch]
+	base = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions"
+	url = f'{base}/runs/{run_id}'
+	run = api(url)
+	revision = run['head_sha']
+	require(str(run['id']) == run_id and run['repository']['full_name'] == os.environ['GITHUB_REPOSITORY']
+	        and run['path'] == '.github/workflows/build.yml' and run['status'] == 'completed'
+	        and run['event'] in ('push', 'workflow_dispatch')
+	        and run['head_branch'] == os.environ['DEFAULT_BRANCH']
+	        and run['head_repository']['id'] == run['repository']['id'],
+	        'Expected a completed default-branch Build overlay run from this repository')
+	# Bind the artifact and successful upload job to the revision recorded by Actions.
+	require(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', revision), 'Invalid recorded source revision')
+	print(f'Recovering {arch} from run {run_id} at {revision}')
+
+	artifacts = [a for a in api(f'{url}/artifacts')['artifacts'] if a['name'] == f'packages-{arch}']
+	require(len(artifacts) == 1, 'Expected exactly one matching artifact')
+	artifact = artifacts[0]
+	origin = artifact['workflow_run']
+	require(not artifact['expired'] and origin['head_sha'] == revision and str(origin['id']) == run_id
+	        and origin['repository_id'] == origin['head_repository_id'] == run['repository']['id']
+	        and origin['head_branch'] == run['head_branch'], 'Expired or mismatched artifact')
+	# A later architecture can fail after this job successfully uploaded its packages.
+	jobs = api(f'{url}/jobs?per_page=100')['jobs']
+	require(any(j['name'].startswith(job + ' / ') and j['name'].endswith(' / compile')
+	            and str(j['run_id']) == run_id and j['head_sha'] == revision and j['conclusion'] == 'success'
+	            and j['started_at'] <= artifact['created_at'] <= j['completed_at']
+	            and any(s['name'].startswith('Run actions/upload-artifact@')
+	                    and s['conclusion'] == 'success' for s in j['steps']) for j in jobs),
+	        'No successful matching upload job in this run attempt')
+
+	with tempfile.TemporaryFile() as archive:
+		subprocess.run(['gh', 'api', f"{base}/artifacts/{artifact['id']}/zip"], stdout=archive, check=True)
+		archive.seek(0)
+		digest = 'sha256:' + hashlib.file_digest(archive, 'sha256').hexdigest()
+		require(digest == artifact['digest'], 'Artifact digest mismatch')
+		print(f"Verified artifact {artifact['id']} {digest}")
+		dest = Path('incoming')
+		dest.mkdir()
+		with zipfile.ZipFile(archive) as packages:
+			require(packages.infolist(), 'Empty artifact')
+			for item in packages.infolist():
+				require(re.fullmatch(r'[A-Za-z0-9_+][A-Za-z0-9_+.~-]*\.' + arch + r'\.xbps', item.filename)
+				        and item.file_size, f'Unexpected archive entry {item.filename!r}')
+				with packages.open(item) as src, (dest / item.filename).open('xb') as out:
+					shutil.copyfileobj(src, out)
+			for path in dest.iterdir():
+				main = verify_package(path, arch)
+				require((dest / main).is_file(), f'Missing source package binary {main}')
+
+
+if __name__ == '__main__':
+	recover()

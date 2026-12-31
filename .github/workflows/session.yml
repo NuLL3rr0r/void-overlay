@@ -1,0 +1,130 @@
+name: Build session
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        type: string
+        required: true
+      session:
+        type: number
+        required: true
+      previous:
+        type: string
+        default: ''
+      last:
+        type: boolean
+        default: false
+    outputs:
+      checkpoint:
+        value: ${{ jobs.compile.outputs.checkpoint }}
+      status:
+        value: ${{ jobs.compile.outputs.status }}
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      checkpoint: ${{ steps.finish.outputs.checkpoint }}
+      status: ${{ steps.finish.outputs.status }}
+    env:
+      ARCH: ${{ fromJSON(inputs.plan).arch }}
+      DEPENDENCY_MODE: ${{ fromJSON(inputs.plan).dependency_mode }}
+      PACKAGES: ${{ fromJSON(inputs.plan).packages }}
+      IMAGE: ${{ fromJSON(inputs.plan).image }}
+      SOURCE_DATE_EPOCH: ${{ fromJSON(inputs.plan).epoch }}
+      SESSION: ${{ inputs.session }}
+      PREVIOUS: ${{ inputs.previous }}
+      VOID_REV: ${{ fromJSON(inputs.plan).void_rev }}
+      CACHE_DIR: .void-packages/hostdir/ccache
+      BUILD_MINUTES: 310
+      CACHE_MIB: ${{ fromJSON(inputs.plan).cache_mib }}
+    steps:
+      - name: Set session deadline
+        run: |
+          [[ $VOID_REV =~ ^[0-9a-f]{40}$ ]] || exit 1
+          echo "START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: void-linux/void-packages
+          ref: ${{ env.VOID_REV }}
+          path: .void-packages
+          persist-credentials: false
+      - id: keys
+        env:
+          REPO_DIGEST: ${{ fromJSON(inputs.plan).repo_digest }}
+        run: |
+          [[ $(git -C .void-packages rev-parse HEAD) == "$VOID_REV" ]] || {
+            echo "::error::Void checkout differs from the selected revision $VOID_REV"
+            exit 1
+          }
+          [[ $REPO_DIGEST =~ ^[0-9a-f]{64}$ ]] || exit 1
+          mkdir -p .void-packages/hostdir
+          echo "$REPO_DIGEST" > .void-packages/hostdir/resolved-repodata
+          scripts/ci/cache keys
+      - uses: actions/cache/restore@v6
+        id: restore
+        with:
+          path: ${{ env.CACHE_DIR }}
+          key: ${{ inputs.previous || steps.keys.outputs.key }}
+          restore-keys: ${{ inputs.previous == '' && steps.keys.outputs.prefix || '' }}
+          fail-on-cache-miss: ${{ inputs.previous != '' }}
+      - name: Build and measure progress
+        id: build
+        # Backstop for a stuck Docker daemon or container setup/cleanup.
+        timeout-minutes: 325
+        env:
+          RESTORED: ${{ steps.restore.outputs.cache-matched-key }}
+          NEW_KEY: ${{ steps.keys.outputs.key }}
+        run: scripts/ci/session
+      - name: Check free cache budget
+        id: budget
+        if: steps.build.outputs.status == 'checkpoint'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS: ${{ steps.build.outputs.status }}
+          RESTORED: ${{ steps.restore.outputs.cache-matched-key }}
+          PREFIX: ${{ steps.keys.outputs.prefix }}
+        run: scripts/ci/cache budget
+      - uses: actions/cache/save@v6
+        if: steps.budget.outputs.allowed == 'true'
+        with:
+          path: ${{ env.CACHE_DIR }}
+          key: ${{ steps.keys.outputs.key }}
+      # cache/save can issue a warning and still return success.
+      - uses: actions/cache/restore@v6
+        id: verify
+        if: steps.budget.outputs.allowed == 'true'
+        with:
+          path: ${{ env.CACHE_DIR }}
+          key: ${{ steps.keys.outputs.key }}
+          lookup-only: true
+      - uses: actions/upload-artifact@v7
+        id: packages
+        if: steps.build.outputs.status == 'complete'
+        with:
+          name: packages-${{ env.ARCH }}
+          path: out/*.xbps
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 4
+          overwrite: true
+      - name: Verify checkpoint or finalize package upload
+        id: finish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS: ${{ steps.build.outputs.status }}
+          NEW_KEY: ${{ steps.keys.outputs.key }}
+          VERIFIED: ${{ steps.verify.outputs.cache-hit }}
+          ARTIFACT_ID: ${{ steps.packages.outputs.artifact-id }}
+          PREFIX: ${{ steps.keys.outputs.prefix }}
+          LAST: ${{ inputs.last }}
+        run: scripts/ci/cache finish

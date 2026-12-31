@@ -1,0 +1,128 @@
+name: Build one architecture
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        type: string
+        required: true
+      void_override:
+        type: string
+        required: true
+      dependency_mode:
+        type: string
+        required: true
+      cache_mib:
+        type: string
+        required: true
+      packages:
+        type: string
+        required: true
+      image:
+        type: string
+        required: true
+      epoch:
+        type: string
+        required: true
+    outputs:
+      status:
+        value: ${{ jobs.fifth.outputs.status || jobs.fourth.outputs.status || jobs.third.outputs.status || jobs.second.outputs.status || jobs.first.outputs.status }}
+
+# Separate runner jobs keep the triggering SHA, ref, inputs and artifacts.
+# A session returns a key only after verifying its new checkpoint.
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      plan: ${{ steps.resolve.outputs.plan }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: void-linux/void-packages
+          ref: ${{ inputs.void_override || 'master' }}
+          path: .void-upstream
+          # Scan past batches of unrelated rebuilds, still at most 32 probes.
+          fetch-depth: ${{ inputs.void_override && 1 || 2048 }}
+          persist-credentials: false
+      - name: Probe Void revisions for ${{ inputs.arch }}
+        id: resolve
+        timeout-minutes: 30
+        env:
+          INPUTS: ${{ toJSON(inputs) }}
+          ARCH: ${{ inputs.arch }}
+          PACKAGES: ${{ inputs.packages }}
+          IMAGE: ${{ inputs.image }}
+          SOURCE_DATE_EPOCH: ${{ inputs.epoch }}
+          DEPENDENCY_MODE: ${{ inputs.dependency_mode }}
+          VOID_OVERRIDE: ${{ inputs.void_override }}
+        run: |
+          docker run --rm --init --privileged -v "$PWD:/work" -w /work \
+            -e BUILDER_UID="$(id -u)" -e ARCH -e PACKAGES -e SOURCE_DATE_EPOCH \
+            -e DEPENDENCY_MODE -e VOID_OVERRIDE "$IMAGE" /bin/sh scripts/ci/container resolve
+          revision=$(cat .void-upstream/selected-revision)
+          [[ $revision =~ ^[0-9a-f]{40}$ ]] || exit 1
+          digest=$(cat .void-upstream/resolved-repodata)
+          [[ $digest =~ ^[0-9a-f]{64}$ ]] || exit 1
+          plan=$(jq -c --arg rev "$revision" --arg digest "$digest" \
+            '.void_rev = $rev | .repo_digest = $digest' <<< "$INPUTS")
+          echo "plan=$plan" >> "$GITHUB_OUTPUT"
+          echo "Selected void-packages \`$revision\` for $ARCH" >> "$GITHUB_STEP_SUMMARY"
+
+  first:
+    needs: resolve
+    uses: ./.github/workflows/session.yml
+    with:
+      plan: ${{ needs.resolve.outputs.plan }}
+      session: 1
+
+  second:
+    needs: [resolve, first]
+    if: needs.first.outputs.checkpoint != ''
+    uses: ./.github/workflows/session.yml
+    with:
+      plan: ${{ needs.resolve.outputs.plan }}
+      session: 2
+      previous: ${{ needs.first.outputs.checkpoint }}
+
+  third:
+    needs: [resolve, second]
+    if: needs.second.outputs.checkpoint != ''
+    uses: ./.github/workflows/session.yml
+    with:
+      plan: ${{ needs.resolve.outputs.plan }}
+      session: 3
+      previous: ${{ needs.second.outputs.checkpoint }}
+
+  fourth:
+    needs: [resolve, third]
+    if: needs.third.outputs.checkpoint != ''
+    uses: ./.github/workflows/session.yml
+    with:
+      plan: ${{ needs.resolve.outputs.plan }}
+      session: 4
+      previous: ${{ needs.third.outputs.checkpoint }}
+
+  fifth:
+    needs: [resolve, fourth]
+    if: needs.fourth.outputs.checkpoint != ''
+    uses: ./.github/workflows/session.yml
+    with:
+      plan: ${{ needs.resolve.outputs.plan }}
+      session: 5
+      previous: ${{ needs.fourth.outputs.checkpoint }}
+      last: true
+
+  require-completion:
+    needs: [first, second, third, fourth, fifth]
+    if: ${{ !cancelled() && !failure() && !contains(needs.*.outputs.status, 'complete') && !contains(needs.*.outputs.status, 'unsupported') }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error::No session confirmed completion for this architecture."
+          exit 1

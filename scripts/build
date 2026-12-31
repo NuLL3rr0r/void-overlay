@@ -3,12 +3,20 @@
 set -euo pipefail
 
 # Usage: scripts/build ARCH PACKAGE...
+# DEPENDENCY_MODE=auto uses conf/binary-only.conf. Override with binary-only
+# or allow-source to apply the same dependency policy to every target.
 cd "$(dirname "$0")/.."
 arch=${1:?Usage: scripts/build ARCH PACKAGE...}
 shift
 : "${1:?Specify at least one source package}"
 [[ $arch =~ ^[a-z0-9_]+(-musl)?$ ]]
 BASE_SHA= scripts/select "$@" >/dev/null
+case ${DEPENDENCY_MODE:-auto} in
+	auto) mapfile -t binary_only < conf/binary-only.conf ;;
+	binary-only) binary_only=("$@") ;;
+	allow-source) binary_only=() ;;
+	*) echo "Invalid DEPENDENCY_MODE: $DEPENDENCY_MODE" >&2; exit 1 ;;
+esac
 
 # Use a dedicated checkout. Copy the full overlay so dependencies and
 # relative subpackage links resolve inside the xbps-src chroot.
@@ -35,7 +43,14 @@ done
 
 cd "$tree"
 src=(./xbps-src -A "$arch")
-if [[ ! -s masterdir-$arch/.xbps_chroot_init ]]; then
+if [[ ${OVERLAY_PROBE:-} == yes ]]; then
+	[[ -s masterdir-$arch/.xbps_chroot_init && $(<"masterdir-$arch/.xbps_chroot_init") == "$arch" ]] || {
+		echo "Missing or incorrect resolver baseline for $arch" >&2
+		exit 1
+	}
+	# Keep remote repositories enabled, using only the bootstrap's indexes.
+	src+=(-n -L)
+elif [[ ! -s masterdir-$arch/.xbps_chroot_init ]]; then
 	"${src[@]}" binary-bootstrap
 fi
 # Match Void's archs globs (including exclusions) before a CI matrix build.
@@ -50,24 +65,53 @@ supports_arch() {
 	[[ $# == 0 || $pattern == '~'* ]]
 }
 
-built=0
+expected=()
 for name do
-	if [[ -n ${OVERLAY_OUTPUT:-} ]]; then
-		archs=$("${src[@]}" -q show-pkg-var "$name" <<< archs)
-		read -ra patterns <<< "$archs"
+	if [[ -n ${OVERLAY_OUTPUT:-} || ${OVERLAY_PROBE:-} == yes ]]; then
+		metadata=$("${src[@]}" -q show-pkg-var "$name" <<< $'archs\nsubpackages\nversion\nrevision')
+		mapfile -t fields <<< "$metadata"
+		read -ra patterns <<< "${fields[0]}"
 		if ! supports_arch "${patterns[@]}"; then
-			echo "Skipping $name on $arch (archs=$archs)"
+			echo "Skipping $name on $arch (archs=${fields[0]})"
 			continue
 		fi
+		read -ra subpackages <<< "${fields[1]}"
+		for pkg in "$name" "${subpackages[@]}"; do
+			expected+=("$pkg-${fields[2]}_${fields[3]}.$arch.xbps")
+		done
 	fi
-	"${src[@]}" pkg "$name"
-	built=1
+	options=()
+	for target in "${binary_only[@]}"; do
+		if [[ $name == "$target" ]]; then
+			echo "$name: requiring binary dependencies (-1). Missing versions will stop the build."
+			options=(-1)
+			break
+		fi
+	done
+	if [[ ${OVERLAY_PROBE:-} == yes ]]; then
+		# Only the disposable resolver checkout has the dry-run driver.
+		cmp ../scripts/ci/probe common/xbps-src/libexec/build.sh
+		rm -f hostdir/overlay-probe-result
+		"${src[@]}" "${options[@]}" fetch "$name"
+		result=$(cat hostdir/overlay-probe-result 2>/dev/null || :)
+		case "${options[*]}:$result" in
+			-1:strict|:binary) ;;
+			:partial) echo "::warning::$name on $arch passed only a partial dependency check (source builds required)." ;;
+			*) echo "::error::Unexpected xbps-src probe result '$result' for $name (${options[*]}). Check the upstream driver and -1 handling." >&2; exit 1 ;;
+		esac
+	else
+		"${src[@]}" "${options[@]}" pkg "$name"
+	fi
 done
 
 # CI starts with an empty binpkgs. Exclude official packages built as
 # dependencies while keeping overlay subpackages with srcpkgs links.
 if [[ -n ${OVERLAY_OUTPUT:-} ]]; then
-	((built)) || exit 0
+	if (( ! ${#expected[@]} )); then
+		echo "No selected packages support $arch"
+		touch hostdir/unsupported
+		exit 0
+	fi
 	mkdir -p "$OVERLAY_OUTPUT"
 	for file in hostdir/binpkgs/*."$arch".xbps; do
 		[[ -f $file ]] || continue
@@ -76,8 +120,10 @@ if [[ -n ${OVERLAY_OUTPUT:-} ]]; then
 		[[ -f ../srcpkgs/$name/template ]] || continue
 		cp "$file" "$OVERLAY_OUTPUT/"
 	done
-	compgen -G "$OVERLAY_OUTPUT/*.xbps" >/dev/null || {
-		echo "No overlay binaries found in hostdir/binpkgs" >&2
-		exit 1
-	}
+	for file in "${expected[@]}"; do
+		[[ -s $OVERLAY_OUTPUT/$file ]] || {
+			echo "Missing or empty overlay package: $file" >&2
+			exit 1
+		}
+	done
 fi

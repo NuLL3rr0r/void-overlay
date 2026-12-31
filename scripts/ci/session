@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+
+"""Run a disposable build, then classify it before allowing any cache upload."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+
+def entries(cache):
+	# A cleanup can redistribute digest paths among directory levels.
+	# Count missing restored entries separately from ccache cleanup passes.
+	return {''.join(p.relative_to(cache).parts) for p in cache.glob('[0-9a-f]/**/*')
+	        if len(p.name) >= 16 and p.is_file()}
+
+
+def manifests(cache):
+	return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+	        for p in cache.glob('overlay-*.deps') if p.stat().st_size}
+
+
+def report(cache, start):
+	print(f'Elapsed {int(time.time()) - start}s', flush=True)
+	# Live cache files may disappear between du's directory scan and stat.
+	for command in (['df', '-h', '.'], ['free', '-h'], ['du', '-sh', cache]):
+		subprocess.run(command, check=False)
+
+
+def run(env, deadline):
+	cmd = ['docker', 'run', '--rm', '--init', '--privileged',
+	       '-v', f'{Path.cwd()}:/work', '-w', '/work',
+	       '-e', f'BUILDER_UID={os.getuid()}', '-e', 'OVERLAY_OUTPUT=/work/out',
+	       '-e', 'SOURCE_DATE_EPOCH', '-e', 'ARCH', '-e', 'PACKAGES', '-e', 'CACHE_DIR',
+	       '-e', 'DEPENDENCY_MODE',
+	       env['IMAGE'], '/bin/sh', 'scripts/ci/container']
+	progress = {}
+	objects = set()
+	package = None
+	failed = False
+	last_report = time.monotonic()
+	with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+	                      text=True, errors='replace') as proc:
+		for line in proc.stdout:
+			print(line, end='', flush=True)
+			if line.startswith('Overlay build: '):
+				package = line.split()[-1]
+			if line.startswith('FAILED:') or 'ninja: error:' in line:
+				failed = True
+			if package and (m := re.match(r'^\[(\d+)/(\d+)\]', line)):
+				done, total = map(int, m.groups())
+				if done > progress.get(package, [0])[0]:
+					progress[package] = [done, total]
+				if obj := re.search(r'\b(?:CC|CXX) (\S+\.o)$', line):
+					objects.add(package + '/' + obj[1])
+			if time.monotonic() - last_report >= 1800:
+				print(f'Build budget left: {deadline - int(time.time())}s', flush=True)
+				report(Path(env['CACHE_DIR']), int(env['START']))
+				last_report = time.monotonic()
+	return proc.returncode, progress, objects, failed
+
+
+def stats(path):
+	values = dict(line.split() for line in path.read_text().splitlines())
+	def count(key):
+		return int(values[key])
+	return (count('direct_cache_hit') + count('preprocessed_cache_hit'),
+	        count('cache_miss'), count('cleanups_performed'))
+
+
+def rate(hits, misses):
+	return f'{hits}/{hits + misses} ({100 * hits / max(1, hits + misses):.1f}%)'
+
+
+def main(env):
+	cache = Path(env['CACHE_DIR'])
+	host = cache.parent
+	cache.mkdir(parents=True, exist_ok=True)
+	state = cache / 'overlay.json'
+	prior = json.loads(state.read_text()) if state.exists() else {}
+	restored = env['RESTORED']
+	before = entries(cache)
+	if (env['PREVIOUS'] and restored != env['PREVIOUS']) or prior.get('key', '') != restored:
+		sys.exit('Checkpoint identity mismatch')
+	if restored and (not before or len(before) != prior['entries']):
+		sys.exit('Incomplete restored ccache')
+	if restored and (not prior.get('manifests') or manifests(cache) != prior['manifests']):
+		sys.exit('Missing or damaged checkpoint dependency manifests. Start with a fresh cache.')
+	print(f'Session {env["SESSION"]}, restored={restored or "cold"}, entries={len(before)}')
+	start = int(env['START'])
+	deadline = start + int(env['BUILD_MINUTES']) * 60
+	(host / 'deadline').write_text(str(deadline))
+	(cache / 'ccache.conf').write_text(
+		f'max_size = {int(env["CACHE_MIB"])}Mi\ncompression_level = 5\nstats = true\n')
+	report(cache, start)
+	rc, progress, objects, failed = run(env, deadline)
+	report(cache, start)
+	interrupted = (host / 'interrupted').exists()
+	print(f'Container exit={rc}, checkpoint signal={interrupted}, Ninja failure={failed}')
+	if rc == 0 and not interrupted:
+		if (host / 'unsupported').exists():
+			print(f'No eligible packages for {env["ARCH"]}. Skipping artifact upload.')
+			with open(env['GITHUB_OUTPUT'], 'a') as output:
+				print('status=unsupported', file=output)
+			return
+		status = 'complete'
+	elif rc == 75 and interrupted and not failed and time.time() >= deadline:
+		status = 'checkpoint'
+	else:
+		sys.exit('Build failed or was cancelled. No continuation.')
+
+	after = entries(cache)
+	hits, misses, cleanups = stats(host / 'session.stats')
+	dh, dm, dc = (n - old for n, old in zip((hits, misses, cleanups), prior.get('stats', [0, 0, 0])))
+	old_steps = sum(v[0] for v in prior.get('ninja', {}).values())
+	steps = sum(v[0] for v in progress.values())
+	history = cache / 'overlay-objects'
+	seen = set(history.read_text().splitlines()) if history.exists() else set()
+	percentages = ', '.join(f'{pkg} {n}/{total} ({n / max(total, 1):.2%})'
+	                        for pkg, (n, total) in progress.items())
+	elapsed = int(time.time()) - start
+	cumulative = prior.get('seconds', 0) + elapsed
+	message = (
+		f'{env["ARCH"]} session {env["SESSION"]}: {status}, {elapsed}s ({cumulative}s cumulative)\n'
+		f'Ninja high-water marks: {percentages or "unavailable"}, change {steps - old_steps:+d}\n'
+		f'Ninja C/C++ object paths: {len(objects - seen)} new, {len(objects & seen)} repeated, '
+		f'{len(objects | seen)} distinct across sessions\n'
+		f'Cache hits {rate(dh, dm)}, misses {dm}, cleanups {dc}\n'
+		f'Cumulative hits {rate(hits, misses)}, misses {misses}, cleanups {cleanups}\n'
+		f'Cache entries {len(after)}, new {len(after-before)}, restored entries lost '
+		f'(eviction estimate) {len(before-after)}')
+	print(message)
+	with open(env['GITHUB_STEP_SUMMARY'], 'a') as summary:
+		print('~~~\n' + message + '\n~~~', file=summary)
+
+	if status == 'checkpoint':
+		dependencies = manifests(cache)
+		if not dependencies:
+			sys.exit('No dependency manifest recorded. Refusing to save checkpoint.')
+		advanced = True
+		if not (after - before) or dm <= 0 or min(dh, dc) < 0:
+			sys.exit('No new cacheable work or invalid counters. Stopping.')
+		if prior:
+			if dh * 10 < dh + dm:
+				sys.exit('Under 10% cache hits. Stopping to prevent a cold-build loop.')
+			# Ninja can schedule different objects in a different order. A full
+			# ccache can also replace older entries without growing in size.
+			new_objects = len(objects - seen)
+			if old_steps:
+				advanced = (steps - old_steps) * 100 >= old_steps or (
+					new_objects > 0 and new_objects * 100 >= len(seen))
+			else:
+				advanced = (len(after) - len(before)) * 100 >= len(before)
+			if not advanced and prior.get('stalled'):
+				sys.exit('Two sessions below 1% progress. Stopping automatic continuation.')
+			if not advanced:
+				print('::warning::Low progress. Allowing one more session to confirm.')
+			for pkg, previous in prior.get('ninja', {}).items():
+				if previous[0] > progress.get(pkg, [0])[0]:
+					progress[pkg] = previous
+		history.write_text('\n'.join(sorted(objects | seen)))
+		state.write_text(json.dumps(dict(key=env['NEW_KEY'], stats=[hits, misses, cleanups],
+		                                 manifests=dependencies,
+		                                 stalled=not advanced,
+		                                 seconds=cumulative, entries=len(after), ninja=progress)))
+	with open(env['GITHUB_OUTPUT'], 'a') as output:
+		print(f'status={status}', file=output)
+
+
+if __name__ == '__main__':
+	main(os.environ)

@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+
+# Selection-only entry point for xbps-src's native build.sh interface.
+# Keep the real template, build options, virtuals, staging and recursion.
+# Stop at dependency resolution, before any distfile fetch or compilation.
+unsupported() {
+	echo "Unsupported xbps-src probe interface: $*" >&2
+	exit 1
+}
+[[ $# -ge 3 && $# -le 5 && -n $IN_CHROOT && -z $4 && -z $5 &&
+	( $3 == fetch || $3 == pkg ) ]] || unsupported "expected native build.sh arguments in chroot"
+readonly PKGNAME="$1" XBPS_TARGET_PKG="$2" XBPS_TARGET="$3"
+readonly XBPS_CROSS_BUILD="$4" XBPS_CROSS_PREPARE="$5"
+export XBPS_TARGET
+for f in "$XBPS_SHUTILSDIR"/*.sh; do
+	. "$f" || unsupported "cannot load $f"
+done
+for func in setup_pkg check_pkg_arch install_pkg_deps install_pkg_from_repos setup_pkg_depends msg_error; do
+	declare -F "$func" >/dev/null || unsupported "missing function $func"
+done
+[[ -n $XBPS_INSTALL_CMD ]] || unsupported "missing XBPS_INSTALL_CMD"
+if [[ -z $OVERLAY_PLAN ]]; then
+	OVERLAY_PLAN=$(mktemp -d /host/overlay-plan.XXXXXXXX) || exit 1
+	export OVERLAY_PLAN
+else
+	echo "::warning::Partial probe: $PKGNAME requires a source build. Its output and final dependency transaction cannot be verified before compilation."
+	touch "$OVERLAY_PLAN/.partial" || exit 1
+fi
+[[ ! -e $OVERLAY_PLAN/$PKGNAME ]] || exit 0
+case " ${OVERLAY_CHAIN:-} " in
+	*" $PKGNAME "*) msg_error "Cyclic build dependency: $OVERLAY_CHAIN $PKGNAME\n" ;;
+esac
+export OVERLAY_CHAIN="${OVERLAY_CHAIN:-} $PKGNAME"
+setup_pkg "$PKGNAME" || exit 1
+readonly SOURCEPKG="$sourcepkg"
+check_pkg_arch || exit 1
+
+# Only a top-level binary-only probe can justify skipping history. Capture
+# the native, option-expanded requirements before -1 can terminate the driver.
+# Source recursion and binary transaction failures have no such shortcut.
+if [[ $XBPS_TARGET == fetch && -n $XBPS_BUILD_ONLY_ONE_PKG && $PKGNAME == "$XBPS_TARGET_PKG" ]]; then
+	(
+		set -f
+		runtime=$(setup_pkg_depends "" 1 1) || exit 1
+		printf '%s\n' $hostmakedepends $makedepends $checkdepends $runtime
+	) > "$OVERLAY_PLAN/inputs" && mv "$OVERLAY_PLAN/inputs" /host/overlay-strict-inputs ||
+		echo "::warning::Could not record strict requirements. Checking consecutive revisions."
+fi
+
+# xbps-src calls this function for host and target after it resolves
+# missing dependencies recursively. Those source packages have no binary
+# yet. Check their own dependencies recursively, but omit the prospective
+# binaries from the parent transaction. With -1, Void rejects them first.
+declare -A transaction=()
+install_pkg_from_repos() {
+	local dep
+	[[ $# -ge 3 && -z $1 && ( $2 == host || $2 == target ) ]] ||
+		unsupported "unexpected install_pkg_from_repos arguments"
+	declare -p host_missing_deps missing_deps >/dev/null 2>&1 ||
+		unsupported "missing source dependency arrays"
+	shift 2
+	for dep do
+		case " ${host_missing_deps[*]} ${missing_deps[*]} " in
+			*" $dep "*) continue ;;
+		esac
+		transaction[$dep]=1
+	done
+	return 0
+}
+install_pkg_deps "$PKGNAME" "$XBPS_TARGET_PKG" pkg "$XBPS_CROSS_BUILD" "$XBPS_CROSS_PREPARE" || exit 1
+
+# Check host and target together on these native architectures. Runtime
+# dependencies are a separate transaction and may include virtual providers.
+check_transaction() {
+	local phase=$1
+	shift
+	(( $# )) || return 0
+	echo "Checking $# binary $phase dependencies for $pkgver"
+	$XBPS_INSTALL_CMD -n "$@" > "$OVERLAY_PLAN/transaction.log" 2>&1 || {
+		cat "$OVERLAY_PLAN/transaction.log"
+		msg_error "$pkgver: XBPS $phase dependency transaction failed\n"
+	}
+}
+check_transaction build "${!transaction[@]}"
+runtime=$(setup_pkg_depends "" 1 1) || exit 1
+transaction=()
+for dep in $runtime; do
+	[[ -e $OVERLAY_PLAN/$dep ]] && continue
+	case " $sourcepkg $subpackages " in
+		*" $dep "*) continue ;;
+	esac
+	transaction[$dep]=1
+done
+check_transaction runtime "${!transaction[@]}"
+for output in $sourcepkg $subpackages; do
+	touch "$OVERLAY_PLAN/$output" || exit 1
+done
+if [[ $XBPS_TARGET == fetch ]]; then
+	result=binary
+	[[ -z $XBPS_BUILD_ONLY_ONE_PKG ]] || result=strict
+	[[ ! -e $OVERLAY_PLAN/.partial ]] || result=partial
+	echo "$result" > /host/overlay-probe-result || exit 1
+fi
+exit 0

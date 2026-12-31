@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# The trailing separator prevents x86_64 from matching x86_64-musl.
+family="overlay-v1-${ARCH}."
+api="repos/$GITHUB_REPOSITORY/actions/caches"
+inventory() {
+	gh api --paginate "$api?per_page=100" --jq '.actions_caches[]' | jq -s .
+}
+
+case $1 in
+keys)
+	identity=$(printf '%s\n' "$VOID_REV" "$PACKAGES" "$IMAGE" "$SOURCE_DATE_EPOCH" "$CACHE_MIB" "$DEPENDENCY_MODE" | sha256sum)
+	prefix="$family$GITHUB_SHA-${identity%% *}-"
+	[[ -z $PREVIOUS || $PREVIOUS == "$prefix"* ]] || exit 1
+	echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+	echo "key=$prefix$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$SESSION" >> "$GITHUB_OUTPUT"
+	echo "Session $SESSION: $ARCH $PACKAGES at $GITHUB_SHA, Void $VOID_REV, $IMAGE, ccache ${CACHE_MIB} MiB"
+	echo "Dependency mode: $DEPENDENCY_MODE"
+	;;
+budget)
+	[[ $STATUS == checkpoint ]] || exit 1
+	entries=$(inventory)
+	used=$(jq 'map(.size_in_bytes) | add // 0' <<< "$entries")
+	size=$(du -sb "$CACHE_DIR" | cut -f1)
+	reserve=$((512*1024**2))
+	limit=$((10*1024**3 - reserve))
+	# actions/cache creates a tar archive in RUNNER_TEMP while the
+	# restored tree is still on disk. Check before retiring anything.
+	free=$(df -B1 --output=avail "$RUNNER_TEMP" | tail -1)
+	echo "Repository cache bytes=$used, new tree bytes=$size, free archive bytes=$free"
+	if ((free < size + reserve)); then
+		echo "::warning::Not enough runner disk for the cache archive. Keeping the previous snapshot."
+		exit 1
+	fi
+	# Retire a large restored checkpoint early only if that frees enough space.
+	if ((used + size > limit && CACHE_MIB > 4096)) &&
+		[[ $PREFIX == "$family"* && $RESTORED == "$PREFIX"* ]]; then
+		id=$(jq -r --arg ref "$GITHUB_REF" --arg key "$RESTORED" \
+			--argjson needed "$((used + size - limit))" '
+			map(select(.ref == $ref and .key == $key)) |
+			if length == 1 and .[0].size_in_bytes >= $needed then .[0].id else empty end
+		' <<< "$entries")
+		if [[ -n $id ]]; then
+			echo "::warning::Retiring $RESTORED before upload. A failed upload will lose this checkpoint."
+			gh api --method DELETE "$api/$id"
+			for delay in 0 2 5 10; do
+				sleep "$delay"
+				used=$(inventory | jq 'map(.size_in_bytes) | add // 0')
+				((used + size <= limit)) && break
+			done
+		fi
+	fi
+	if ((used + size > limit)); then
+		echo "::warning::Insufficient free cache space for safe replacement. Review Actions caches."
+		exit 1
+	else
+		echo "allowed=true" >> "$GITHUB_OUTPUT"
+	fi
+	;;
+finish)
+	case $STATUS in
+	unsupported)
+		echo "status=unsupported" >> "$GITHUB_OUTPUT"
+		exit 0
+		;;
+	complete)
+		[[ ${ARTIFACT_ID:-} =~ ^[1-9][0-9]*$ ]] || {
+			echo "::error::Missing or invalid artifact ID for packages-$ARCH"
+			exit 1
+		}
+		echo "Verified packages-$ARCH artifact $ARTIFACT_ID"
+		;;
+	checkpoint)
+		[[ $VERIFIED == true ]] || { echo "::error::Checkpoint upload not verified"; exit 1; }
+		;;
+	*) exit 1 ;;
+	esac
+
+	# Limit cleanup to this ref and build plan. Keep other recoverable builds.
+	[[ $PREFIX == "$family"?* ]] || exit 1
+	entries=$(inventory | jq --arg ref "$GITHUB_REF" --arg prefix "$PREFIX" \
+		'[.[] | select(.ref == $ref and (.key | startswith($prefix)))]')
+	if [[ $STATUS == complete ]]; then
+		for id in $(jq -r '.[].id' <<< "$entries"); do
+			gh api --method DELETE "$api/$id"
+		done
+		echo "status=complete" >> "$GITHUB_OUTPUT"
+		exit 0
+	fi
+
+	# Rotate only after the replacement is visible on the same ref.
+	if jq -e --arg key "$NEW_KEY" 'any(.key == $key and .size_in_bytes > 0)' <<< "$entries" >/dev/null; then
+		for id in $(jq -r --arg key "$NEW_KEY" '.[] | select(.key != $key) | .id' <<< "$entries"); do
+			gh api --method DELETE "$api/$id"
+		done
+	else
+		echo "::warning::Cache inventory has not caught up. Keeping the previous snapshot."
+	fi
+	echo "Verified checkpoint $NEW_KEY"
+	[[ $LAST != true ]] || { echo "::error::Session limit reached. Checkpoint retained."; exit 1; }
+	echo "checkpoint=$NEW_KEY" >> "$GITHUB_OUTPUT"
+	;;
+*) exit 2 ;;
+esac

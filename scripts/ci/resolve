@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+
+# Runs as builder in the architecture resolver's disposable Void container only.
+set -euo pipefail
+upstream=.void-upstream
+tree=$PWD/.void-packages
+case $ARCH in
+	x86_64|x86_64-musl) ;;
+	*) exit 2 ;;
+esac
+started=$SECONDS
+probes=0
+static=0
+[[ ! -e $tree && ! -L $tree ]] || { echo "Resolver needs an unused $tree" >&2; exit 1; }
+cleanup() {
+	local status=$?
+	trap - EXIT
+	trap '' INT TERM HUP
+	if [[ -d $tree ]]; then
+		git -C "$upstream" worktree remove --force "$tree" || status=1
+	fi
+	if [[ -n ${scratch:-} ]]; then rm -rf -- "$scratch" || status=1; fi
+	echo "Void resolution for $ARCH: $probes native probe(s), $static static rejection(s) in $((SECONDS - started))s"
+	exit "$status"
+}
+scratch=
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+read -ra packages <<< "$PACKAGES"
+source scripts/ci/dependencies.sh
+if [[ -n ${VOID_OVERRIDE:-} ]]; then
+	[[ $(git -C "$upstream" rev-parse HEAD) == "$VOID_OVERRIDE" ]] || exit 1
+	revisions=("$VOID_OVERRIDE")
+else
+	history=$(git -C "$upstream" rev-list --first-parent --max-count=2048 HEAD)
+	mapfile -t revisions <<< "$history"
+fi
+
+# The probe intercepts the native driver and its install callback. Refuse
+# unfamiliar calling conventions before starting xbps-src in this checkout.
+driver=common/xbps-src/libexec/build.sh
+deps=common/xbps-src/shutils/build_dependencies.sh
+require_interface() {
+	if ! grep -Fq -- "$2" "$tree/$1"; then
+		echo "Unsupported xbps-src interface in $1. Expected: $2" >&2
+		return 1
+	fi
+}
+
+check_interface() {
+	require_interface xbps-src '$XBPS_LIBEXECDIR/build.sh $XBPS_TARGET_PKG $XBPS_TARGET_PKG' || return 1
+	require_interface "$driver" 'install_pkg_deps $PKGNAME $XBPS_TARGET_PKG pkg $XBPS_CROSS_BUILD $XBPS_CROSS_PREPARE' || return 1
+	require_interface "$deps" 'local -a host_missing_deps missing_deps missing_rdeps' || return 1
+	require_interface "$deps" 'install_pkg_from_repos "" host "${host_binpkg_deps[@]}"' || return 1
+	require_interface "$deps" 'install_pkg_from_repos "$cross" target "${binpkg_deps[@]}"' || return 1
+	require_interface "$deps" 'setup_pkg_depends "" 1 1' || return 1
+	require_interface xbps-src 'n) XBPS_ARG_SKIP_SYNC=1; XBPS_OPTIONS+=" -n"' || return 1
+	require_interface xbps-src 'L) export NOCOLORS=1; XBPS_OPTIONS+=" -L"' || return 1
+	require_interface common/xbps-src/shutils/chroot.sh '-z "$XBPS_SKIP_SYNC"' || return 1
+	require_interface common/xbps-src/shutils/chroot.sh 'echo "staging=true" >> $confdir/00-xbps-src.conf' || return 1
+}
+
+# -n suppresses sync, but fetch still updates and prunes the chroot. Only
+# omit the single update between repository setup and the native driver.
+prepare_probe() {
+	check_interface || return 1
+	if ! awk '
+		/^[[:space:]]*fetch\|extract\|patch\|configure\|build\|check\|install\|pkg\)/ { fetch=1; synced=0 }
+		/^[[:space:]]*;;/ { fetch=0 }
+		!NF || /^[[:space:]]*#/ { print; next }
+		/update_base_chroot[[:space:]]+keep-all-force/ {
+			if (!fetch || !synced || NF != 2 || $1 != "update_base_chroot" || $2 != "keep-all-force") exit 1
+			expect_driver=1
+			count++
+			next
+		}
+		fetch && /update_base_chroot/ { exit 1 }
+		expect_driver && (!fetch || $1 != "$XBPS_LIBEXECDIR/build.sh" || $2 != "$XBPS_TARGET_PKG" || $3 != "$XBPS_TARGET_PKG") { exit 1 }
+		{ expect_driver=0; synced=(fetch && NF == 1 && $1 == "chroot_sync_repodata") }
+		{ print }
+		END { if (count != 1 || expect_driver) exit 1 }
+	' "$tree/xbps-src" > "$scratch/driver" || ! bash -n "$scratch/driver" ||
+		! install -m755 "$scratch/driver" "$tree/xbps-src"; then
+		echo "Cannot safely disable exactly one xbps-src fetch base update" >&2
+		return 1
+	fi
+}
+
+scratch=$(mktemp -d "$PWD/$upstream/resolver.XXXXXXXX")
+log=$scratch/probe.log
+master=$tree/masterdir-$ARCH
+baseline_rev=
+
+# binary-bootstrap installs the repository's base-chroot, prepares accounts
+# and hosts from the tree, then runs clean (reconfiguration and autodeps).
+# Compare committed inputs, never the patched driver or generated files.
+baseline_inputs=(
+	xbps-src etc/defaults.conf common/chroot-style/uchroot.sh
+	common/xbps-src/shutils/{chroot,common,pkgtarget,cross}.sh
+	srcpkgs/base-chroot/template srcpkgs/base-files/files/{passwd,group,hosts}
+	'common/repo-keys/*.plist' 'etc/repo-keys/*.plist' 'etc/xbps.d/custom/*.conf'
+	etc/xbps.d/repos-local.conf etc/xbps.d/repos-local-"$ARCH"-multilib.conf
+	etc/xbps.d/repos-remote-"$ARCH"{,-multilib}.conf
+)
+if [[ $ARCH == *-musl ]]; then
+	baseline_inputs+=(etc/xbps.d/repos-remote-musl.conf)
+else
+	baseline_inputs+=(etc/xbps.d/repos-remote.conf)
+fi
+
+# Walk first-parent changes once. Repeating Git history queries with many
+# pathspecs is expensive in Void's large srcpkgs directory. Compare merges
+# to their first parent, and include both sides of renames.
+skip_unchanged() {
+	local label=$1 boundary first=$next
+	shift
+	(( next < ${#revisions[@]} )) || return 0
+	if [[ ! -f $scratch/changes ]]; then
+		if ! git -C "$upstream" log --first-parent --diff-merges=first-parent --no-renames \
+			--format=':%H' --name-only "${revisions[-1]}..${revisions[0]}" > "$scratch/changes"; then
+			echo "::warning::Cannot verify changed paths. Checking consecutive revisions."
+			: > "$scratch/changes"
+		fi
+	fi
+	[[ -s $scratch/changes ]] || return 0
+	boundary=$(awk -v start=":$revision" '
+		NR == FNR { watch[$0]=1; next }
+		/^:[0-9a-f]+$/ { if ($0 == start) active=1; commit=substr($0,2); next }
+		active && NF {
+			do {
+				if ($0 in watch || /^"/) { print commit; exit }
+			} while (sub(/\/[^/]+$/, ""))
+		}
+		END { if (!active) exit 1 }
+	' <(printf '%s\n' "$@") "$scratch/changes") || return 0
+	# The commit introducing a change still has the rejected state. Resume
+	# at its parent, or exhaust the bounded history if nothing changed.
+	: "${boundary:=${revisions[-1]}}"
+	[[ $boundary != "$revision" ]] || return 0
+	local i
+	for ((i=next; i<${#revisions[@]}; i++)); do
+		[[ ${revisions[i]} == "$boundary" ]] || continue
+		next=$((i + 1))
+		break
+	done
+	(( next > first )) || return 0
+	echo "Skipped $((next - first)) older revisions with unchanged $label through $boundary"
+}
+
+# Under -1 xbps-src checks the root's direct requirements before recursion.
+# Transitive binary dependencies come from the frozen indexes. Never infer
+# equivalence for a nested failure, an unknown layout or a failed transaction.
+skip_strict_failure() {
+	local inputs=$tree/hostdir/overlay-strict-inputs failure blocker dep source direct=
+	local -a paths=(xbps-src common etc srcpkgs/base-files srcpkgs/base-chroot srcpkgs/*)
+	[[ ${#packages[@]} == 1 && -s $inputs ]] || return 0
+	failure=$(sed -nE 's/^=> ERROR: dep ([^ ]+) not found: -1 passed: instructed not to build$/\1/p' "$log")
+	[[ -n $failure && $failure != *$'\n'* ]] || return 0
+	blocker=$(xbps-uhelper getpkgname "$failure") || return 0
+	while IFS= read -r dep; do
+		[[ $dep =~ ^[[:alnum:]_+][[:alnum:].+_-]*$ ]] || return 0
+		source=$dep
+		if [[ -L $tree/srcpkgs/$dep ]]; then
+			source=$(readlink "$tree/srcpkgs/$dep") || return 0
+		fi
+		[[ $source =~ ^[[:alnum:]_+][[:alnum:].+_-]*$ &&
+			! -L $tree/srcpkgs/$source && -f $tree/srcpkgs/$source/template &&
+			! -L $tree/srcpkgs/$source/template ]] || return 0
+		paths+=("srcpkgs/$dep" "srcpkgs/$source")
+		[[ $dep != "$blocker" ]] || direct=yes
+	done < "$inputs"
+	[[ $direct ]] || return 0
+	skip_unchanged "strict inputs ($failure)" "${paths[@]}"
+}
+
+bootstrap() {
+	local start=$SECONDS
+	echo "Preparing one $ARCH base-chroot and repository snapshot at $revision"
+	if ! (cd "$tree" && ./xbps-src -A "$ARCH" -L binary-bootstrap) > "$log" 2>&1 ||
+		[[ ! -s $master/.xbps_chroot_init || $(<"$master/.xbps_chroot_init") != "$ARCH" ]]; then
+		cat "$log" >&2
+		echo "::error::$revision: bootstrap failed after $((SECONDS - start))s. No usable $ARCH baseline."
+		exit 1
+	fi
+	# Save the installed binaries and signed indexes, never a candidate's
+	# writable hostdir. Dry runs need no further downloads or package installs.
+	overlay_repo_digest "$master" "$ARCH" > "$upstream/resolved-repodata" || {
+		cat "$log" >&2
+		echo "::error::Cannot read $ARCH repository indexes after bootstrap."
+		exit 1
+	}
+	mv "$master" "$scratch/base"
+	baseline_rev=$revision
+	echo "Bootstrap and repository sync completed in $((SECONDS - start))s"
+}
+
+next=0
+while (( next < ${#revisions[@]} && probes < 32 )); do
+	revision=${revisions[next++]}
+	start=$SECONDS
+	echo "[revision $next/${#revisions[@]}] Checking $ARCH $revision ($DEPENDENCY_MODE): $PACKAGES"
+	if [[ -n $baseline_rev ]] && ! git -C "$upstream" diff --quiet "$baseline_rev" "$revision" -- "${baseline_inputs[@]}"; then
+		((++static))
+		echo "$revision rejected: bootstrap inputs differ from $baseline_rev for $ARCH"
+		git -C "$upstream" diff --name-only "$baseline_rev" "$revision" -- "${baseline_inputs[@]}"
+		skip_unchanged "bootstrap inputs" "${baseline_inputs[@]}" common/repo-keys etc/repo-keys etc/xbps.d/custom
+		continue
+	fi
+	git -C "$upstream" worktree add --quiet --detach "$tree" "$revision"
+	if ! prepare_probe > "$log" 2>&1; then
+		((++static))
+		reason=$(tail -n1 "$log")
+		skip_unchanged "driver interface" xbps-src "$driver" "$deps" common/xbps-src/shutils/chroot.sh
+	else
+		printf '%s\n' XBPS_CHROOT_CMD=uchroot XBPS_CCACHE=yes > "$tree/etc/conf"
+		if [[ -z $baseline_rev ]]; then bootstrap; fi
+		# chroot_init, chroot_sync_repodata and setup_pkg write configuration,
+		# keys and build state even with -n. Never use hard links to the base.
+		if (( next == ${#revisions[@]} || probes == 31 )); then
+			mv "$scratch/base" "$master"
+		else
+			cp -a --reflink=auto "$scratch/base" "$master"
+		fi
+		install -m755 scripts/ci/probe "$tree/$driver"
+		((++probes))
+		echo "Native probe $probes/32"
+		if OVERLAY_PROBE=yes scripts/build "$ARCH" "${packages[@]}" > "$log" 2>&1; then
+			result="binary checks passed"
+			if grep -q '^::warning::.*partial dependency check' "$log"; then
+				result="partial check only, source builds still required"
+			fi
+			grep -E '^(::warning::|Skipping |Checking [0-9]+ binary)' "$log" || :
+			echo "$revision selected for $ARCH in $((SECONDS - start))s: $result"
+			echo "$revision" > "$upstream/selected-revision"
+			exit 0
+		fi
+		reason=$(grep -im1 -E 'ERROR:|::error::|unsupported xbps-src|breaks installed|unresolved|not found: -1' "$log" || tail -n1 "$log")
+		if (( next < ${#revisions[@]} && probes < 32 )); then skip_strict_failure; fi
+	fi
+	echo "::group::$revision rejected for $ARCH in $((SECONDS - start))s: ${reason:-probe failed}"
+	# Keep every diagnostic, omitting only routine successful lookups.
+	sed -E '/^ +\[(host|check|target|runtime)\] [^ ]+: found \(/d' "$log"
+	echo "::endgroup::"
+	git -C "$upstream" worktree remove --force "$tree"
+done
+echo "::error::No compatible Void revision after $probes native probes and $static static rejections for $ARCH ($PACKAGES). Review missing versions and transaction conflicts, retry after mirror sync or specify a compatible void_revision."
+exit 1
